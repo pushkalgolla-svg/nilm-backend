@@ -83,23 +83,91 @@ AUTH_TOKEN_EXPECTED  = "nilm_sec_token_2026"
 
 mqtt_client_instance = None
 mqtt_status_info = {"connected": False, "error": None, "last_msg": None}
-edge_node_info = {
-    "device_id": "esp32-nilm-01",
-    "status": "OFFLINE",
-    "mode": "WOKWI_SIMULATION",
-    "firmware": "2.1.0",
-    "last_seen": None,
-    "free_heap_bytes": 0
+active_source: str = "wokwi"
+session_start_time: float = time.time()
+
+
+def _create_channel_state(source_key: str, device_id: str, mode_label: str) -> Dict[str, Any]:
+    """Creates an isolated live telemetry, analytics, and breaker state container per edge source."""
+    return {
+        "source": source_key,
+        "device_id": device_id,
+        "edge_node": {
+            "device_id": device_id,
+            "status": "OFFLINE",
+            "mode": mode_label,
+            "firmware": "2.1.0",
+            "last_seen": None,
+            "free_heap_bytes": 0,
+        },
+        "breaker_status": "ARMED",
+        "session_start_time": time.time(),
+        "peak_demand_w": 0.0,
+        "accumulated_energy_kwh": 0.0,
+        "last_energy_calc_time": time.time(),
+        "last_db_telemetry_save": 0.0,
+        "appliance_runtimes_sec": {
+            "Ceiling Fan": 0.0,
+            "Electric Iron": 0.0,
+            "Fast Charger": 0.0,
+        },
+        "event_history": [],
+        "latest_data": {
+            "timestamp": None,
+            "mode": f"{source_key} ({device_id})",
+            "breaker_status": "ARMED",
+            "total_current_rms": 0.0,
+            "delta_i": 0.0,
+            "voltage_rms": 230.0,
+            "imu": {
+                "accel_x_g": 0.0,
+                "accel_y_g": 0.0,
+                "accel_z_g": 1.0,
+                "gyro_x_dps": 0.0,
+                "gyro_y_dps": 0.0,
+                "gyro_z_dps": 0.0,
+                "vibration_magnitude_g": 1.0,
+            },
+            "ml_inference": {
+                "predicted_appliance": "Standby",
+                "confidence": 1.0,
+                "model": "DecisionTreeClassifier (max_depth=5)",
+                "last_inference_time": None,
+            },
+            "appliances": {
+                "Ceiling Fan": {"current_rms": 0.0, "status": "OFF"},
+                "Electric Iron": {"current_rms": 0.0, "status": "OFF"},
+                "Fast Charger": {"current_rms": 0.0, "status": "OFF"},
+            },
+        },
+    }
+
+
+channels: Dict[str, Dict[str, Any]] = {
+    "wokwi": _create_channel_state("wokwi", "esp32-wokwi-01", "WOKWI_SIMULATION"),
+    "hardware": _create_channel_state("hardware", "esp32-hardware-01", "PHYSICAL_HARDWARE"),
 }
 
-breaker_status: str = "ARMED"
-session_start_time: float = time.time()
-peak_demand_w: float = 0.0
-appliance_runtimes_sec: Dict[str, float] = {
-    "Ceiling Fan": 0.0,
-    "Electric Iron": 0.0,
-    "Fast Charger": 0.0,
-}
+
+def normalize_source(source: Optional[str]) -> str:
+    """Resolves query/payload source identifiers to 'wokwi' or 'hardware'."""
+    if not source:
+        return active_source
+    s = source.strip().lower()
+    if s in ("hardware", "real", "physical", "esp32-hardware-01"):
+        return "hardware"
+    if s in ("wokwi", "sim", "simulation", "esp32-wokwi-01"):
+        return "wokwi"
+    return active_source
+
+
+def resolve_source_from_payload(payload_dict: dict) -> str:
+    """Determines whether an incoming MQTT payload originated from Wokwi or Physical Hardware."""
+    device_id = str(payload_dict.get("device_id", "")).lower()
+    mode = str(payload_dict.get("mode", "")).upper()
+    if mode == "PHYSICAL_HARDWARE" or "hardware" in device_id or "real" in device_id:
+        return "hardware"
+    return "wokwi"
 
 # -----------------------------------------------------------------------------
 # SQLite Database Persistence Layer
@@ -161,15 +229,22 @@ def init_db():
         print(f"[SQLite Init Error] {e}")
 
 
-def load_events_from_db(limit: int = 50) -> List[Dict[str, Any]]:
+def load_events_from_db(limit: int = 50, device_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Loads existing persisted events to populate in-memory history on startup."""
     try:
         with get_db_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, timestamp, appliance, current_a, delta_i_a, power_w, vibration_g, latency_us, status, health_status
-                FROM events_log ORDER BY id DESC LIMIT ?
-            """, (limit,))
+            if device_ids:
+                placeholders = ",".join("?" for _ in device_ids)
+                cursor.execute(f"""
+                    SELECT id, timestamp, appliance, current_a, delta_i_a, power_w, vibration_g, latency_us, status, health_status
+                    FROM events_log WHERE device_id IN ({placeholders}) ORDER BY id DESC LIMIT ?
+                """, (*device_ids, limit))
+            else:
+                cursor.execute("""
+                    SELECT id, timestamp, appliance, current_a, delta_i_a, power_w, vibration_g, latency_us, status, health_status
+                    FROM events_log ORDER BY id DESC LIMIT ?
+                """, (limit,))
             rows = cursor.fetchall()
             events = []
             for r in reversed(rows):
@@ -318,11 +393,8 @@ def get_tod_tariff_info() -> Dict[str, Any]:
     }
 
 
-accumulated_energy_kwh: float = 0.0
-last_energy_calc_time: float = time.time()
 TARIFF_INR_PER_KWH: float = 7.50
 CARBON_FACTOR_KG_PER_KWH: float = 0.82
-event_history: List[Dict[str, Any]] = []
 
 
 def calculate_health_score(vib_mag: float, appliance: str) -> Tuple[int, str, bool]:
@@ -362,42 +434,41 @@ def calculate_health_score(vib_mag: float, appliance: str) -> Tuple[int, str, bo
     return score, status, fault
 
 
-def update_analytics_and_events(current_rms: float, voltage: float, delta_i: float, pred_label: str, vib_mag: float, latency_us: int):
-    global accumulated_energy_kwh, last_energy_calc_time, peak_demand_w
+def update_analytics_and_events(ch: Dict[str, Any], current_rms: float, voltage: float, delta_i: float, pred_label: str, vib_mag: float, latency_us: int):
     now_ts = time.time()
-    dt_sec = max(0.0, now_ts - last_energy_calc_time)
+    dt_sec = max(0.0, now_ts - ch["last_energy_calc_time"])
     if dt_sec > 120.0:  # Cap large gaps
         dt_sec = 1.0
     dt_hours = dt_sec / 3600.0
-    last_energy_calc_time = now_ts
+    ch["last_energy_calc_time"] = now_ts
 
     power_w = current_rms * voltage
-    if power_w > peak_demand_w:
-        peak_demand_w = round(power_w, 1)
+    if power_w > ch["peak_demand_w"]:
+        ch["peak_demand_w"] = round(power_w, 1)
 
-    # Accumulate duty cycle runtime for ON appliances
-    for app_name, app_info in latest_data.get("appliances", {}).items():
+    # Accumulate duty cycle runtime for ON appliances in this channel
+    for app_name, app_info in ch["latest_data"].get("appliances", {}).items():
         if app_info.get("status") == "ON" or app_info.get("state") == "ON":
-            appliance_runtimes_sec[app_name] = appliance_runtimes_sec.get(app_name, 0.0) + dt_sec
+            ch["appliance_runtimes_sec"][app_name] = ch["appliance_runtimes_sec"].get(app_name, 0.0) + dt_sec
 
     tod = get_tod_tariff_info()
     effective_rate = tod["rate_inr"]
 
-    accumulated_energy_kwh += (power_w / 1000.0) * dt_hours
+    ch["accumulated_energy_kwh"] += (power_w / 1000.0) * dt_hours
 
     # Unified Predictive Maintenance Assessment
     health_score, anomaly_status, bearing_fault = calculate_health_score(vib_mag, pred_label)
 
-    cost_inr = round(accumulated_energy_kwh * effective_rate, 2)
+    cost_inr = round(ch["accumulated_energy_kwh"] * effective_rate, 2)
     projected_monthly = round((power_w / 1000.0) * 24 * 30 * effective_rate, 2)
-    carbon_kg = round(accumulated_energy_kwh * CARBON_FACTOR_KG_PER_KWH, 4)
+    carbon_kg = round(ch["accumulated_energy_kwh"] * CARBON_FACTOR_KG_PER_KWH, 4)
     carbon_g = round(carbon_kg * 1000, 1)
 
     potential_savings_hourly = round(((power_w / 1000.0) * (tod["peak_rate_inr"] - tod["off_peak_rate_inr"])), 2)
 
-    total_session_sec = max(1.0, now_ts - session_start_time)
+    total_session_sec = max(1.0, now_ts - ch["session_start_time"])
     duty_cycles = {}
-    for app_name, sec_val in appliance_runtimes_sec.items():
+    for app_name, sec_val in ch["appliance_runtimes_sec"].items():
         mins = int(sec_val // 60)
         hrs = int(mins // 60)
         rem_mins = mins % 60
@@ -408,10 +479,12 @@ def update_analytics_and_events(current_rms: float, voltage: float, delta_i: flo
         }
 
     # Log event if delta_i represents a state jump or first event
-    if abs(delta_i) >= 0.15 or len(event_history) == 0:
+    ev_hist = ch["event_history"]
+    if abs(delta_i) >= 0.15 or len(ev_hist) == 0:
         now_iso = datetime.now(timezone.utc).isoformat()
         new_ev = {
-            "id": len(event_history) + 1,
+            "id": len(ev_hist) + 1,
+            "device_id": ch["device_id"],
             "timestamp": now_iso,
             "appliance": pred_label,
             "current_a": round(current_rms, 2),
@@ -422,19 +495,20 @@ def update_analytics_and_events(current_rms: float, voltage: float, delta_i: flo
             "status": "ACTIVE" if current_rms >= 0.18 else "STANDBY",
             "health_status": anomaly_status
         }
-        event_history.append(new_ev)
+        ev_hist.append(new_ev)
         save_event_to_db(new_ev)
-        if len(event_history) > 50:
-            event_history.pop(0)
+        if len(ev_hist) > 50:
+            ev_hist.pop(0)
 
+    is_hw = ch["source"] == "hardware"
     return {
-        "energy_kwh": round(accumulated_energy_kwh, 5),
+        "energy_kwh": round(ch["accumulated_energy_kwh"], 5),
         "cost_inr": cost_inr,
         "tariff_rate_inr": effective_rate,
         "tod_tariff": tod,
         "potential_savings_hourly_inr": potential_savings_hourly,
         "duty_cycles": duty_cycles,
-        "peak_demand_w": peak_demand_w,
+        "peak_demand_w": ch["peak_demand_w"],
         "projected_monthly_inr": projected_monthly,
         "carbon_kg": carbon_kg,
         "carbon_g": carbon_g,
@@ -448,8 +522,8 @@ def update_analytics_and_events(current_rms: float, voltage: float, delta_i: flo
             "inference_latency_us": latency_us,
             "ram_usage_kb": 42.6,
             "flash_usage_kb": 184.2,
-            "hardware": "ESP32 Xtensa 240MHz",
-            "execution_location": "Edge Node (Wokwi on-chip)",
+            "hardware": "DOIT ESP32 DEVKIT V1 (240MHz)" if is_hw else "ESP32 Xtensa 240MHz",
+            "execution_location": "Physical Hardware (On-Chip)" if is_hw else "Edge Node (Wokwi on-chip)",
         }
     }
 
@@ -458,10 +532,13 @@ def update_analytics_and_events(current_rms: float, voltage: float, delta_i: flo
 # MQTT Telemetry & Lifecycle Ingestion
 # -----------------------------------------------------------------------------
 def process_mqtt_telemetry(payload_dict: dict):
-    """Processes incoming MQTT telemetry supporting flat and nested JSON schemas."""
-    global last_wifi_telemetry_time, last_db_telemetry_save
+    """Processes incoming MQTT telemetry and routes it to the isolated Wokwi or Hardware buffer."""
+    global last_wifi_telemetry_time
     last_wifi_telemetry_time = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
+
+    source_key = resolve_source_from_payload(payload_dict)
+    ch = channels[source_key]
 
     # Extract electrical parameters (support flat or nested 'electrical')
     elec = payload_dict.get("electrical", {})
@@ -488,11 +565,19 @@ def process_mqtt_telemetry(payload_dict: dict):
     latency_us = int(payload_dict.get("inference_latency_us", tinyml.get("latency_us", random.randint(12, 16))))
     state_event = payload_dict.get("state_event", tinyml.get("state_event", "STEADY_STATE"))
 
-    device_id = payload_dict.get("device_id", "esp32-nilm-01")
-    edge_node_info["last_seen"] = now_iso
-    edge_node_info["status"] = "ONLINE"
+    default_dev_id = "esp32-hardware-01" if source_key == "hardware" else "esp32-wokwi-01"
+    device_id = payload_dict.get("device_id", default_dev_id)
+
+    ch["device_id"] = device_id
+    ch["edge_node"]["device_id"] = device_id
+    ch["edge_node"]["last_seen"] = now_iso
+    ch["edge_node"]["status"] = "ONLINE"
+    if "mode" in payload_dict:
+        ch["edge_node"]["mode"] = payload_dict["mode"]
+    else:
+        ch["edge_node"]["mode"] = "PHYSICAL_HARDWARE" if source_key == "hardware" else "WOKWI_SIMULATION"
     if "free_heap_bytes" in payload_dict:
-        edge_node_info["free_heap_bytes"] = payload_dict["free_heap_bytes"]
+        ch["edge_node"]["free_heap_bytes"] = payload_dict["free_heap_bytes"]
 
     imu_data = {
         "accel_x_g": accel_x, "accel_y_g": accel_y, "accel_z_g": accel_z,
@@ -508,26 +593,25 @@ def process_mqtt_telemetry(payload_dict: dict):
         pred_label, confidence = run_live_inference(current_rms, delta_i, imu_data)
         model_source = "DecisionTreeClassifier (Cloud)"
 
-    global breaker_status
     if "breaker_status" in payload_dict:
-        breaker_status = payload_dict["breaker_status"]
+        ch["breaker_status"] = payload_dict["breaker_status"]
 
-    classified_apps = apply_inference_to_appliances(pred_label, current_rms, imu_data)
-    analytics = update_analytics_and_events(current_rms, voltage, delta_i, pred_label, vib_mag, latency_us)
+    classified_apps = apply_inference_to_appliances(pred_label, current_rms, imu_data, ch["breaker_status"])
+    analytics = update_analytics_and_events(ch, current_rms, voltage, delta_i, pred_label, vib_mag, latency_us)
 
     with data_lock:
-        latest_data["timestamp"] = now_iso
-        latest_data["mode"] = f"mqtt ({device_id})"
-        latest_data["breaker_status"] = breaker_status
-        latest_data["total_current_rms"] = round(current_rms, 3)
-        latest_data["delta_i"] = round(delta_i, 3)
-        latest_data["voltage_rms"] = round(voltage, 1)
-        latest_data["appliances"] = classified_apps
-        latest_data["imu"] = imu_data
-        latest_data["analytics"] = analytics
-        latest_data["predictive_maintenance"] = analytics["predictive_maintenance"]
-        latest_data["edge_benchmark"] = analytics["edge_benchmark"]
-        latest_data["ml_inference"] = {
+        ch["latest_data"]["timestamp"] = now_iso
+        ch["latest_data"]["mode"] = f"{source_key} ({device_id})"
+        ch["latest_data"]["breaker_status"] = ch["breaker_status"]
+        ch["latest_data"]["total_current_rms"] = round(current_rms, 3)
+        ch["latest_data"]["delta_i"] = round(delta_i, 3)
+        ch["latest_data"]["voltage_rms"] = round(voltage, 1)
+        ch["latest_data"]["appliances"] = classified_apps
+        ch["latest_data"]["imu"] = imu_data
+        ch["latest_data"]["analytics"] = analytics
+        ch["latest_data"]["predictive_maintenance"] = analytics["predictive_maintenance"]
+        ch["latest_data"]["edge_benchmark"] = analytics["edge_benchmark"]
+        ch["latest_data"]["ml_inference"] = {
             "predicted_appliance": pred_label,
             "confidence": round(confidence, 3),
             "model": model_source,
@@ -536,8 +620,8 @@ def process_mqtt_telemetry(payload_dict: dict):
 
     # Downsampled database persistence (every 5 seconds or whenever event occurs)
     now_sec = time.time()
-    if abs(delta_i) >= 0.15 or (now_sec - last_db_telemetry_save >= 5.0):
-        last_db_telemetry_save = now_sec
+    if abs(delta_i) >= 0.15 or (now_sec - ch["last_db_telemetry_save"] >= 5.0):
+        ch["last_db_telemetry_save"] = now_sec
         save_telemetry_to_db({
             "timestamp": now_iso,
             "device_id": device_id,
@@ -546,10 +630,10 @@ def process_mqtt_telemetry(payload_dict: dict):
             "power_w": round(current_rms * voltage, 1),
             "vib_mag": vib_mag,
             "predicted_appliance": pred_label,
-            "breaker_status": breaker_status
+            "breaker_status": ch["breaker_status"]
         })
 
-    print(f"[MQTT TELEMETRY] Node: {device_id} | I: {current_rms:.2f}A | dI: {delta_i:+.2f}A | {state_event} -> {pred_label} ({confidence*100:.1f}%)")
+    print(f"[MQTT {source_key.upper()}] Node: {device_id} | I: {current_rms:.2f}A | dI: {delta_i:+.2f}A | {state_event} -> {pred_label} ({confidence*100:.1f}%)")
 
 
 def on_mqtt_connect(client, userdata, flags, reason_code, properties=None):
@@ -572,25 +656,34 @@ def on_mqtt_message(client, userdata, msg):
         elif not isinstance(payload_dict, dict):
             return
 
+        source_key = resolve_source_from_payload(payload_dict)
+        ch = channels[source_key]
+
         if msg.topic == MQTT_TOPIC_STATUS:
-            # Handle node birth or Last-Will-and-Testament death
+            # Handle node birth or Last-Will-and-Testament death per channel
             node_status = payload_dict.get("status", "ONLINE")
-            edge_node_info["status"] = node_status
-            edge_node_info["last_seen"] = datetime.now(timezone.utc).isoformat()
+            ch["edge_node"]["status"] = node_status
+            ch["edge_node"]["last_seen"] = datetime.now(timezone.utc).isoformat()
+            if "device_id" in payload_dict:
+                ch["device_id"] = payload_dict["device_id"]
+                ch["edge_node"]["device_id"] = payload_dict["device_id"]
             if "mode" in payload_dict:
-                edge_node_info["mode"] = payload_dict["mode"]
-            print(f"[MQTT NODE STATUS] {payload_dict.get('device_id')} is now {node_status}")
+                ch["edge_node"]["mode"] = payload_dict["mode"]
+            if "free_heap" in payload_dict:
+                ch["edge_node"]["free_heap_bytes"] = payload_dict["free_heap"]
+            print(f"[MQTT NODE STATUS] {source_key} ({ch['device_id']}) is now {node_status}")
 
         elif msg.topic == MQTT_TOPIC_ACK:
-            # Handle remote command execution acknowledgment
+            # Handle remote command execution acknowledgment per channel
             cmd_id = payload_dict.get("command_id", "unknown")
             action = payload_dict.get("action", "")
             status = payload_dict.get("status", "SUCCESS")
             exec_ms = payload_dict.get("execution_time_ms", 0)
-            global breaker_status
             if "breaker_status" in payload_dict:
-                breaker_status = payload_dict["breaker_status"]
-            print(f"[MQTT COMMAND ACK] Command {cmd_id} ({action}) completed: {status} in {exec_ms}ms")
+                ch["breaker_status"] = payload_dict["breaker_status"]
+                with data_lock:
+                    ch["latest_data"]["breaker_status"] = ch["breaker_status"]
+            print(f"[MQTT COMMAND ACK] {source_key} Command {cmd_id} ({action}) completed: {status} in {exec_ms}ms")
 
         elif msg.topic == MQTT_TOPIC_TELEMETRY:
             process_mqtt_telemetry(payload_dict)
@@ -612,36 +705,6 @@ def start_mqtt_subscriber():
     except Exception as e:
         mqtt_status_info["error"] = str(e)
         print(f"[MQTT Error] Failed to start subscriber: {e}")
-
-
-# Shared state store
-latest_data: Dict[str, Any] = {
-    "timestamp": None,
-    "mode": "simulation" if SIMULATION_MODE else "serial",
-    "total_current_rms": 0.0,
-    "delta_i": 0.0,
-    "voltage_rms": 230.0,
-    "imu": {
-        "accel_x_g": 0.0,
-        "accel_y_g": 0.0,
-        "accel_z_g": 1.0,
-        "gyro_x_dps": 0.0,
-        "gyro_y_dps": 0.0,
-        "gyro_z_dps": 0.0,
-        "vibration_magnitude_g": 1.0,
-    },
-    "ml_inference": {
-        "predicted_appliance": "Standby",
-        "confidence": 1.0,
-        "model": "DecisionTreeClassifier (max_depth=5)",
-        "last_inference_time": None,
-    },
-    "appliances": {
-        "Ceiling Fan": {"current_rms": 0.0, "status": "OFF"},
-        "Electric Iron": {"current_rms": 0.0, "status": "OFF"},
-        "Fast Charger": {"current_rms": 0.0, "status": "OFF"},
-    },
-}
 
 
 # -----------------------------------------------------------------------------
@@ -883,18 +946,17 @@ def run_live_inference(total_current: float, delta_i: float, imu_data: Dict[str,
     return pred_label, confidence
 
 
-def apply_inference_to_appliances(pred_label: str, total_current: float, imu_data: Optional[Dict[str, float]] = None):
+def apply_inference_to_appliances(pred_label: str, total_current: float, imu_data: Optional[Dict[str, float]] = None, current_breaker_status: str = "ARMED"):
     """
     Combinatorial NILM load decomposition across concurrent appliances.
     """
-    global breaker_status
     new_appliances = {
         "Ceiling Fan": {"current_rms": 0.0, "status": "OFF"},
         "Electric Iron": {"current_rms": 0.0, "status": "OFF"},
         "Fast Charger": {"current_rms": 0.0, "status": "OFF"},
     }
 
-    if total_current < 0.10 or breaker_status == "TRIPPED":
+    if total_current < 0.10 or current_breaker_status == "TRIPPED":
         return new_appliances
 
     gyro_y = imu_data.get("gyro_y_dps", 0.0) if imu_data else 0.0
@@ -943,15 +1005,19 @@ def apply_inference_to_appliances(pred_label: str, total_current: float, imu_dat
 # -----------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global worker_thread, trained_classifier, event_history
+    global worker_thread, trained_classifier
     stop_event.clear()
 
-    # 1. Initialize SQLite Database and load recent events
+    # 1. Initialize SQLite Database and load recent events per source channel
     init_db()
-    loaded = load_events_from_db(50)
-    if loaded:
-        event_history = loaded
-        print(f"[SQLite] Restored {len(loaded)} historical events into memory.")
+    wokwi_loaded = load_events_from_db(50, ["esp32-wokwi-01", "esp32-nilm-01"])
+    hw_loaded = load_events_from_db(50, ["esp32-hardware-01"])
+    if wokwi_loaded:
+        channels["wokwi"]["event_history"] = wokwi_loaded
+    if hw_loaded:
+        channels["hardware"]["event_history"] = hw_loaded
+    if wokwi_loaded or hw_loaded:
+        print(f"[SQLite] Restored events -> Wokwi: {len(wokwi_loaded)}, Hardware: {len(hw_loaded)}")
 
     # 2. Train Decision Tree Model on dataset.csv upon startup
     try:
@@ -990,16 +1056,46 @@ app.add_middleware(
 )
 
 
+def _build_sources_summary() -> Dict[str, Any]:
+    """Returns live online/standby status and summary telemetry for both Wokwi and Real Hardware."""
+    now_ts = time.time()
+    summary: Dict[str, Any] = {"active_source": active_source}
+    for key, ch in channels.items():
+        node = ch["edge_node"]
+        last_seen_iso = node.get("last_seen") or ch["latest_data"].get("timestamp")
+        is_fresh = False
+        if last_seen_iso:
+            try:
+                seen_dt = datetime.fromisoformat(last_seen_iso.replace("Z", "+00:00"))
+                is_fresh = (now_ts - seen_dt.timestamp()) < 25.0
+            except Exception:
+                is_fresh = False
+        computed_status = "ONLINE" if (node.get("status") == "ONLINE" and is_fresh) else "OFFLINE"
+        summary[key] = {
+            "device_id": ch["device_id"],
+            "status": computed_status,
+            "mode": node.get("mode"),
+            "last_seen": last_seen_iso,
+            "total_current_a": ch["latest_data"].get("total_current_rms", 0.0),
+            "predicted_appliance": ch["latest_data"].get("ml_inference", {}).get("predicted_appliance", "Standby"),
+            "breaker_status": ch["breaker_status"],
+        }
+    return summary
+
+
 @app.get("/")
 def read_root():
+    ch = channels[active_source]
     return {
         "status": "online",
         "service": "AIoT NILM Edge Node with Decision Tree Classifier & SQLite",
         "simulation_mode": SIMULATION_MODE,
+        "active_source": active_source,
         "delta_i_threshold_a": DELTA_I_THRESHOLD,
         "model_accuracy": f"{model_metrics.get('accuracy', 0) * 100:.2f}%",
         "classes": model_metrics.get("classes", []),
-        "edge_node": edge_node_info
+        "edge_node": ch["edge_node"],
+        "sources": _build_sources_summary(),
     }
 
 
@@ -1015,10 +1111,30 @@ def health_check():
         "mqtt": {
             "connected": mqtt_client_instance.is_connected() if mqtt_client_instance else False,
             "broker": f"{MQTT_BROKER}:{MQTT_PORT}",
-            "edge_node_status": edge_node_info.get("status", "ONLINE")
+            "edge_node_status": channels[active_source]["edge_node"].get("status", "OFFLINE"),
+            "sources": _build_sources_summary(),
         },
         "model_loaded": trained_classifier is not None,
         "uptime_seconds": round(time.time() - session_start_time, 1)
+    }
+
+
+class SourceSwitchPayload(BaseModel):
+    source: str = Field(..., description="Active telemetry source: wokwi or hardware")
+
+
+@app.post("/api/source")
+def switch_active_source(payload: SourceSwitchPayload):
+    """Switches the backend's default telemetry/control source between Wokwi and Real Hardware."""
+    global active_source
+    src = payload.source.strip().lower()
+    if src not in ("wokwi", "hardware"):
+        raise HTTPException(status_code=400, detail="Source must be 'wokwi' or 'hardware'.")
+    active_source = src
+    return {
+        "status": "success",
+        "active_source": active_source,
+        "sources": _build_sources_summary(),
     }
 
 
@@ -1027,36 +1143,39 @@ class ControlPayload(BaseModel):
     auth_token: Optional[str] = Field("nilm_sec_token_2026", description="Security authentication token")
     command_id: Optional[str] = Field(None, description="Optional command ID for idempotency")
     operator: Optional[str] = Field("SCADA_Operator", description="Operator identity")
+    source: Optional[str] = Field(None, description="Target source channel: wokwi or hardware")
 
 
 @app.post("/api/control")
 def send_control_command(payload: ControlPayload):
     """
     Two-Way IoT Cloud-to-Edge Remote Load Shedding.
-    Authenticates token and sends remote breaker trip/reset commands over MQTT.
+    Authenticates token and sends targeted remote breaker trip/reset commands over MQTT.
     """
-    global breaker_status
-
-    # Security Authentication Check
     if payload.auth_token != AUTH_TOKEN_EXPECTED:
         raise HTTPException(status_code=401, detail="Unauthorized control token.")
 
+    src = normalize_source(payload.source)
+    ch = channels[src]
+
     cmd = payload.command.upper().strip()
     if cmd in ("TRIP", "SHED"):
-        breaker_status = "TRIPPED"
+        ch["breaker_status"] = "TRIPPED"
         action = "TRIP"
     else:
-        breaker_status = "ARMED"
+        ch["breaker_status"] = "ARMED"
         action = "RESET"
 
     cmd_id = payload.command_id or f"cmd_{int(time.time() * 1000) % 1000000:06d}"
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # Dispatch structured JSON to MQTT topic
+    # Dispatch targeted structured JSON to MQTT control topic
     control_msg = {
         "command_id": cmd_id,
         "action": action,
         "target": "RELAY_MAIN",
+        "target_device_id": ch["device_id"],
+        "source": src,
         "auth_token": payload.auth_token,
         "operator": payload.operator,
         "timestamp": int(time.time())
@@ -1065,30 +1184,32 @@ def send_control_command(payload: ControlPayload):
     if mqtt_client_instance and mqtt_client_instance.is_connected():
         try:
             mqtt_client_instance.publish(MQTT_TOPIC_CONTROL, json.dumps(control_msg))
-            print(f"[CONTROL] Dispatched MQTT command: {control_msg} -> {MQTT_TOPIC_CONTROL}")
+            print(f"[CONTROL -> {src.upper()}] Dispatched MQTT command: {control_msg}")
         except Exception as e:
             print(f"[CONTROL Error] Failed to publish MQTT control message: {e}")
 
     with data_lock:
-        latest_data["breaker_status"] = breaker_status
+        ch["latest_data"]["breaker_status"] = ch["breaker_status"]
 
     # Persist in SQLite audit log
     audit_record = {
         "timestamp": now_iso,
         "command_id": cmd_id,
-        "action": action,
+        "action": f"{action} ({src})",
         "operator": payload.operator,
         "status": "DISPATCHED",
-        "breaker_status": breaker_status,
+        "breaker_status": ch["breaker_status"],
         "execution_time_ms": 2
     }
     save_audit_command_to_db(audit_record)
 
     return {
         "status": "success",
+        "source": src,
+        "target_device_id": ch["device_id"],
         "command_id": cmd_id,
         "command": action,
-        "breaker_status": breaker_status,
+        "breaker_status": ch["breaker_status"],
         "timestamp": now_iso
     }
 
@@ -1100,22 +1221,27 @@ def get_audit_log():
 
 
 @app.get("/api/events")
-def get_persisted_events():
-    """Returns historical appliance transition events from SQLite."""
-    return load_events_from_db(50)
+def get_persisted_events(source: Optional[str] = None):
+    """Returns historical appliance transition events from SQLite filtered by source."""
+    src = normalize_source(source)
+    dev_ids = ["esp32-wokwi-01", "esp32-nilm-01"] if src == "wokwi" else ["esp32-hardware-01"]
+    return load_events_from_db(50, dev_ids)
 
 
 @app.get("/api/status")
-def get_status():
-    """Returns live telemetry, latest Delta-I jump, ML prediction, appliance states, and node status."""
+def get_status(source: Optional[str] = None):
+    """Returns live telemetry for the requested source ('wokwi' or 'hardware') plus dual-source health summary."""
+    src = normalize_source(source)
+    ch = channels[src]
     with data_lock:
-        voltage = latest_data.get("voltage_rms", 230.0)
-        total_current = latest_data.get("total_current_rms", 0.0)
+        data = ch["latest_data"]
+        voltage = data.get("voltage_rms", 230.0)
+        total_current = data.get("total_current_rms", 0.0)
         total_power = round(total_current * voltage, 2)
 
         appliance_details = {}
         appliance_states = {}
-        for name, details in latest_data.get("appliances", {}).items():
+        for name, details in data.get("appliances", {}).items():
             current = details.get("current_rms", 0.0)
             status = details.get("status", "UNKNOWN")
             power_w = round(current * voltage, 2)
@@ -1126,23 +1252,25 @@ def get_status():
                 "power_w": power_w,
             }
 
-        tod_info = latest_data.get("analytics", {}).get("tod_tariff", get_tod_tariff_info())
-        duty_cycles = latest_data.get("analytics", {}).get("duty_cycles", {})
+        tod_info = data.get("analytics", {}).get("tod_tariff", get_tod_tariff_info())
+        duty_cycles = data.get("analytics", {}).get("duty_cycles", {})
 
         return {
-            "timestamp": latest_data.get("timestamp"),
+            "timestamp": data.get("timestamp"),
             "simulation_mode": SIMULATION_MODE,
-            "mode": latest_data.get("mode"),
-            "edge_node": edge_node_info,
-            "breaker_status": latest_data.get("breaker_status", breaker_status),
-            "peak_demand_kw": round(peak_demand_w / 1000.0, 3),
+            "active_source": src,
+            "sources": _build_sources_summary(),
+            "mode": data.get("mode"),
+            "edge_node": ch["edge_node"],
+            "breaker_status": data.get("breaker_status", ch["breaker_status"]),
+            "peak_demand_kw": round(ch["peak_demand_w"] / 1000.0, 3),
             "tod_tariff": tod_info,
             "duty_cycles": duty_cycles,
             "voltage_v": voltage,
             "total_current_a": total_current,
-            "delta_i_a": latest_data.get("delta_i", 0.0),
+            "delta_i_a": data.get("delta_i", 0.0),
             "total_power_w": total_power,
-            "imu": latest_data.get("imu", {
+            "imu": data.get("imu", {
                 "accel_x_g": 0.0,
                 "accel_y_g": 0.0,
                 "accel_z_g": 1.0,
@@ -1151,7 +1279,7 @@ def get_status():
                 "gyro_z_dps": 0.0,
                 "vibration_magnitude_g": 1.0,
             }),
-            "analytics": latest_data.get("analytics", {
+            "analytics": data.get("analytics", {
                 "energy_kwh": 0.0,
                 "cost_inr": 0.0,
                 "tariff_rate_inr": TARIFF_INR_PER_KWH,
@@ -1161,24 +1289,24 @@ def get_status():
                 "tod_tariff": tod_info,
                 "potential_savings_hourly_inr": 0.0,
                 "duty_cycles": duty_cycles,
-                "peak_demand_w": peak_demand_w,
+                "peak_demand_w": ch["peak_demand_w"],
             }),
-            "predictive_maintenance": latest_data.get("predictive_maintenance", {
+            "predictive_maintenance": data.get("predictive_maintenance", {
                 "health_score": 100,
                 "anomaly_status": "System Idle / Optimal",
                 "bearing_fault": False,
                 "vibration_severity": "Normal",
             }),
-            "edge_benchmark": latest_data.get("edge_benchmark", {
+            "edge_benchmark": data.get("edge_benchmark", {
                 "inference_latency_us": 14,
                 "ram_usage_kb": 42.6,
                 "flash_usage_kb": 184.2,
-                "hardware": "ESP32 Xtensa 240MHz",
-                "execution_location": "Edge Node (Wokwi on-chip)",
+                "hardware": "DOIT ESP32 DEVKIT V1 (240MHz)" if src == "hardware" else "ESP32 Xtensa 240MHz",
+                "execution_location": "Physical Hardware (On-Chip)" if src == "hardware" else "Edge Node (Wokwi on-chip)",
             }),
-            "recent_events": event_history[-20:],
+            "recent_events": ch["event_history"][-20:],
             "recent_audits": get_recent_audit_commands(5),
-            "ml_inference": latest_data.get("ml_inference"),
+            "ml_inference": data.get("ml_inference"),
             "model_metrics": model_metrics,
             "appliance_states": appliance_states,
             "appliances": appliance_details,
@@ -1186,23 +1314,26 @@ def get_status():
 
 
 @app.get("/api/export-csv")
-def export_csv_report():
-    """Generates and downloads a CSV audit report of all logged NILM appliance events."""
+def export_csv_report(source: Optional[str] = None):
+    """Generates and downloads a CSV audit report of logged NILM appliance events for the selected source."""
     from fastapi.responses import Response
     import io
 
+    src = normalize_source(source)
+    ch = channels[src]
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow([
-        "Event ID", "Timestamp (UTC)", "Appliance Detected", 
-        "Current (A)", "Delta-I (A)", "Active Power (W)", 
-        "Vibration Magnitude (g)", "Edge Latency (us)", 
+        "Event ID", "Source", "Device ID", "Timestamp (UTC)", "Appliance Detected",
+        "Current (A)", "Delta-I (A)", "Active Power (W)",
+        "Vibration Magnitude (g)", "Edge Latency (us)",
         "State", "Diagnostic Health Status"
     ])
     with data_lock:
-        for ev in event_history:
+        for ev in ch["event_history"]:
             writer.writerow([
-                ev.get("id"), ev.get("timestamp"), ev.get("appliance"),
+                ev.get("id"), src, ev.get("device_id", ch["device_id"]),
+                ev.get("timestamp"), ev.get("appliance"),
                 ev.get("current_a"), ev.get("delta_i_a"), ev.get("power_w"),
                 ev.get("vibration_g"), ev.get("latency_us"),
                 ev.get("status"), ev.get("health_status")
@@ -1211,7 +1342,7 @@ def export_csv_report():
     return Response(
         content=output.getvalue(),
         media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=nilm_audit_telemetry.csv"}
+        headers={"Content-Disposition": f"attachment; filename=nilm_audit_{src}.csv"}
     )
 
 

@@ -138,9 +138,51 @@ class TestNILMCorePhysicsAndAnalytics(unittest.TestCase):
         self.assertEqual(calculate_health_score(1.50), 55)
 
     def test_duty_cycle(self):
-        """30 minutes active in a 60 minute session = 50.0%."""
+        # 30 minutes active in a 60 minute session = 50.0%
         dc = calculate_duty_cycle(1800.0, 3600.0)
         self.assertEqual(dc, 50.0)
+
+
+class TestDualSourceBuffering(unittest.TestCase):
+
+    def test_wokwi_and_hardware_channel_isolation(self):
+        """Wokwi and Real Hardware streams and breaker controls must remain completely isolated."""
+        import backend
+        backend.init_db()
+        backend.process_mqtt_telemetry({
+            "device_id": "esp32-wokwi-01",
+            "mode": "WOKWI_SIMULATION",
+            "current_rms": 0.38,
+            "delta_i": 0.38,
+            "gyro_y": -1.8,
+            "predicted_appliance": "Ceiling Fan",
+            "breaker_status": "ARMED",
+        })
+        backend.process_mqtt_telemetry({
+            "device_id": "esp32-hardware-01",
+            "mode": "PHYSICAL_HARDWARE",
+            "current_rms": 5.55,
+            "delta_i": 5.55,
+            "gyro_y": 0.0,
+            "predicted_appliance": "Electric Iron",
+            "breaker_status": "ARMED",
+        })
+
+        wokwi_status = backend.get_status("wokwi")
+        hw_status = backend.get_status("hardware")
+
+        self.assertEqual(wokwi_status["active_source"], "wokwi")
+        self.assertEqual(wokwi_status["total_current_a"], 0.38)
+        self.assertEqual(wokwi_status["ml_inference"]["predicted_appliance"], "Ceiling Fan")
+
+        self.assertEqual(hw_status["active_source"], "hardware")
+        self.assertEqual(hw_status["total_current_a"], 5.55)
+        self.assertEqual(hw_status["ml_inference"]["predicted_appliance"], "Electric Iron")
+
+        # Tripping Wokwi must NOT trip Physical Hardware
+        backend.send_control_command(backend.ControlPayload(command="TRIP", source="wokwi"))
+        self.assertEqual(backend.get_status("wokwi")["breaker_status"], "TRIPPED")
+        self.assertEqual(backend.get_status("hardware")["breaker_status"], "ARMED")
 
 
 if __name__ == "__main__":
