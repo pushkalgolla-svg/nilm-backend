@@ -25,7 +25,7 @@ from sklearn.tree import DecisionTreeClassifier
 from sklearn.metrics import confusion_matrix, accuracy_score, classification_report
 from sklearn.model_selection import train_test_split
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
@@ -35,9 +35,6 @@ import paho.mqtt.client as mqtt
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
-SIMULATION_MODE = os.getenv("SIMULATION_MODE", "False").lower() in ("true", "1", "yes")
-SERIAL_PORT = os.getenv("SERIAL_PORT", "COM3")
-SERIAL_BAUDRATE = int(os.getenv("SERIAL_BAUDRATE", "115200"))
 DELTA_I_THRESHOLD = float(os.getenv("DELTA_I_THRESHOLD", "0.15"))  # RMS current jump trigger (Amps)
 
 DATASET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset.csv")
@@ -65,21 +62,27 @@ model_metrics: Dict[str, Any] = {
     "trained_at": None,
 }
 
-# Thread control & event queue
+# Thread control & lock
 stop_event = threading.Event()
-worker_thread = None
 data_lock = threading.Lock()
-last_wifi_telemetry_time: float = 0.0
-last_db_telemetry_save: float = 0.0
 
-# MQTT Topics & Configuration
-MQTT_BROKER = "broker.hivemq.com"
-MQTT_PORT = 1883
+# MQTT & Security Configuration
+MQTT_BROKER = os.getenv("MQTT_BROKER", "broker.hivemq.com")
+MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
 MQTT_TOPIC_TELEMETRY = "nilm/pushkal/telemetry"
 MQTT_TOPIC_STATUS    = "nilm/pushkal/status"
 MQTT_TOPIC_CONTROL   = "nilm/pushkal/control"
 MQTT_TOPIC_ACK       = "nilm/pushkal/ack"
-AUTH_TOKEN_EXPECTED  = "nilm_sec_token_2026"
+AUTH_TOKEN_EXPECTED  = os.getenv("NILM_CONTROL_SECRET") or os.getenv("AUTH_TOKEN_EXPECTED") or "nilm_sec_token_2026"
+CUSTOM_SECRET_CONFIGURED = bool(os.getenv("NILM_CONTROL_SECRET") or os.getenv("AUTH_TOKEN_EXPECTED"))
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://nilm-frontend.vercel.app,http://localhost:3000,http://127.0.0.1:3000"
+    ).split(",")
+    if o.strip()
+]
 
 mqtt_client_instance = None
 mqtt_status_info = {"connected": False, "error": None, "last_msg": None}
@@ -127,6 +130,15 @@ def _create_channel_state(source_key: str, device_id: str, mode_label: str) -> D
                 "gyro_y_dps": 0.0,
                 "gyro_z_dps": 0.0,
                 "vibration_magnitude_g": 1.0,
+            },
+            "harmonics": {
+                "source": "standby",
+                "thd_pct": 0.9,
+                "h1_pct": 100.0,
+                "h3_pct": 0.8,
+                "h5_pct": 0.4,
+                "h7_pct": 0.2,
+                "h9_pct": 0.1,
             },
             "ml_inference": {
                 "predicted_appliance": "Standby",
@@ -215,6 +227,7 @@ def init_db():
                 CREATE TABLE IF NOT EXISTS audit_commands (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
+                    device_id TEXT,
                     command_id TEXT,
                     action TEXT,
                     operator TEXT,
@@ -223,6 +236,11 @@ def init_db():
                     execution_time_ms INTEGER
                 )
             """)
+            # Backwards-compatible migration for existing SQLite files
+            try:
+                cursor.execute("ALTER TABLE audit_commands ADD COLUMN device_id TEXT")
+            except sqlite3.OperationalError:
+                pass
             conn.commit()
             print(f"[SQLite] Database initialized at {DB_PATH} with WAL journal mode.")
     except Exception as e:
@@ -308,10 +326,10 @@ def save_audit_command_to_db(cmd: Dict[str, Any]):
         with get_db_conn() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO audit_commands (timestamp, command_id, action, operator, status, breaker_status, execution_time_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO audit_commands (timestamp, device_id, command_id, action, operator, status, breaker_status, execution_time_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                cmd.get("timestamp"), cmd.get("command_id"), cmd.get("action"),
+                cmd.get("timestamp"), cmd.get("device_id", "esp32-wokwi-01"), cmd.get("command_id"), cmd.get("action"),
                 cmd.get("operator", "SCADA_Operator"), cmd.get("status", "SUCCESS"),
                 cmd.get("breaker_status", "ARMED"), cmd.get("execution_time_ms", 0)
             ))
@@ -320,26 +338,34 @@ def save_audit_command_to_db(cmd: Dict[str, Any]):
         print(f"[SQLite Save Audit Error] {e}")
 
 
-def get_recent_audit_commands(limit: int = 15) -> List[Dict[str, Any]]:
-    """Retrieves recent remote breaker commands for audit logging."""
+def get_recent_audit_commands(limit: int = 15, device_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Retrieves recent remote breaker commands filtered optionally by device_id."""
     try:
         with get_db_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, timestamp, command_id, action, operator, status, breaker_status, execution_time_ms
-                FROM audit_commands ORDER BY id DESC LIMIT ?
-            """, (limit,))
+            if device_ids:
+                placeholders = ",".join("?" for _ in device_ids)
+                cursor.execute(f"""
+                    SELECT id, timestamp, device_id, command_id, action, operator, status, breaker_status, execution_time_ms
+                    FROM audit_commands WHERE device_id IN ({placeholders}) ORDER BY id DESC LIMIT ?
+                """, (*device_ids, limit))
+            else:
+                cursor.execute("""
+                    SELECT id, timestamp, device_id, command_id, action, operator, status, breaker_status, execution_time_ms
+                    FROM audit_commands ORDER BY id DESC LIMIT ?
+                """, (limit,))
             rows = cursor.fetchall()
             return [
                 {
                     "id": r[0],
                     "timestamp": r[1],
-                    "command_id": r[2],
-                    "action": r[3],
-                    "operator": r[4],
-                    "status": r[5],
-                    "breaker_status": r[6],
-                    "execution_time_ms": r[7]
+                    "device_id": r[2],
+                    "command_id": r[3],
+                    "action": r[4],
+                    "operator": r[5],
+                    "status": r[6],
+                    "breaker_status": r[7],
+                    "execution_time_ms": r[8]
                 }
                 for r in rows
             ]
@@ -520,21 +546,20 @@ def update_analytics_and_events(ch: Dict[str, Any], current_rms: float, voltage:
         },
         "edge_benchmark": {
             "inference_latency_us": latency_us,
+            "free_heap_kb": round((ch["edge_node"].get("free_heap_bytes") or 0) / 1024.0, 1),
             "ram_usage_kb": 42.6,
             "flash_usage_kb": 184.2,
-            "hardware": "DOIT ESP32 DEVKIT V1 (240MHz)" if is_hw else "ESP32 Xtensa 240MHz",
+            "hardware": "DOIT ESP32 DEVKIT V1 (240MHz)" if is_hw else "ESP32 DevKit V1 (Wokwi)",
             "execution_location": "Physical Hardware (On-Chip)" if is_hw else "Edge Node (Wokwi on-chip)",
         }
     }
 
 
 # -----------------------------------------------------------------------------
-# MQTT Telemetry & Lifecycle Ingestion
+# MQTT & HTTPS Telemetry Ingestion
 # -----------------------------------------------------------------------------
 def process_mqtt_telemetry(payload_dict: dict):
-    """Processes incoming MQTT telemetry and routes it to the isolated Wokwi or Hardware buffer."""
-    global last_wifi_telemetry_time
-    last_wifi_telemetry_time = time.time()
+    """Processes incoming telemetry and routes it to the isolated Wokwi or Hardware buffer."""
     now_iso = datetime.now(timezone.utc).isoformat()
 
     source_key = resolve_source_from_payload(payload_dict)
@@ -558,12 +583,23 @@ def process_mqtt_telemetry(payload_dict: dict):
     if vib_mag == 0.0:
         vib_mag = round(math.sqrt(accel_x**2 + accel_y**2 + accel_z**2), 4)
 
-    # Extract TinyML parameters (support flat or nested 'tinyml')
+    # Extract TinyML & Goertzel DFT Harmonics parameters
     tinyml = payload_dict.get("tinyml", {})
     predicted_appliance = payload_dict.get("predicted_appliance", tinyml.get("predicted_appliance", ""))
     confidence_val = float(payload_dict.get("confidence", tinyml.get("confidence", 1.0)))
-    latency_us = int(payload_dict.get("inference_latency_us", tinyml.get("latency_us", random.randint(12, 16))))
+    latency_us = int(payload_dict.get("inference_latency_us", tinyml.get("latency_us", 14)))
     state_event = payload_dict.get("state_event", tinyml.get("state_event", "STEADY_STATE"))
+
+    has_live_harmonics = "thd_pct" in payload_dict or "h3_pct" in payload_dict
+    harmonics_data = {
+        "source": "esp32_goertzel_dft" if has_live_harmonics else "standby",
+        "thd_pct": round(float(payload_dict.get("thd_pct", 0.9)), 1),
+        "h1_pct": 100.0,
+        "h3_pct": round(float(payload_dict.get("h3_pct", 0.8)), 1),
+        "h5_pct": round(float(payload_dict.get("h5_pct", 0.4)), 1),
+        "h7_pct": round(float(payload_dict.get("h7_pct", 0.2)), 1),
+        "h9_pct": round(float(payload_dict.get("h9_pct", 0.1)), 1),
+    }
 
     default_dev_id = "esp32-hardware-01" if source_key == "hardware" else "esp32-wokwi-01"
     device_id = payload_dict.get("device_id", default_dev_id)
@@ -608,6 +644,7 @@ def process_mqtt_telemetry(payload_dict: dict):
         ch["latest_data"]["voltage_rms"] = round(voltage, 1)
         ch["latest_data"]["appliances"] = classified_apps
         ch["latest_data"]["imu"] = imu_data
+        ch["latest_data"]["harmonics"] = harmonics_data
         ch["latest_data"]["analytics"] = analytics
         ch["latest_data"]["predictive_maintenance"] = analytics["predictive_maintenance"]
         ch["latest_data"]["edge_benchmark"] = analytics["edge_benchmark"]
@@ -1005,7 +1042,7 @@ def apply_inference_to_appliances(pred_label: str, total_current: float, imu_dat
 # -----------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global worker_thread, trained_classifier
+    global trained_classifier
     stop_event.clear()
 
     # 1. Initialize SQLite Database and load recent events per source channel
@@ -1049,10 +1086,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Device-Key"],
 )
 
 
@@ -1089,8 +1126,8 @@ def read_root():
     return {
         "status": "online",
         "service": "AIoT NILM Edge Node with Decision Tree Classifier & SQLite",
-        "simulation_mode": SIMULATION_MODE,
         "active_source": active_source,
+        "custom_secret_configured": CUSTOM_SECRET_CONFIGURED,
         "delta_i_threshold_a": DELTA_I_THRESHOLD,
         "model_accuracy": f"{model_metrics.get('accuracy', 0) * 100:.2f}%",
         "classes": model_metrics.get("classes", []),
@@ -1107,6 +1144,7 @@ def health_check():
         "status": "healthy",
         "waking": False,
         "service": "NILM Cloud Backend & SQLite",
+        "custom_secret_configured": CUSTOM_SECRET_CONFIGURED,
         "database": db_metrics,
         "mqtt": {
             "connected": mqtt_client_instance.is_connected() if mqtt_client_instance else False,
@@ -1138,9 +1176,30 @@ def switch_active_source(payload: SourceSwitchPayload):
     }
 
 
+@app.post("/api/telemetry")
+def ingest_https_telemetry(
+    payload: Dict[str, Any],
+    x_device_key: Optional[str] = Header(None, alias="X-Device-Key")
+):
+    """
+    Authenticated HTTPS ingestion endpoint for physical ESP32 hardware
+    when bypassing public MQTT brokers.
+    """
+    expected_device_key = os.getenv("NILM_DEVICE_KEY") or AUTH_TOKEN_EXPECTED
+    if not x_device_key or x_device_key != expected_device_key:
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Device-Key.")
+    process_mqtt_telemetry(payload)
+    src = resolve_source_from_payload(payload)
+    return {
+        "status": "ingested",
+        "source": src,
+        "breaker_status": channels[src]["breaker_status"],
+    }
+
+
 class ControlPayload(BaseModel):
     command: str = Field(..., description="Control command: TRIP or RESET")
-    auth_token: Optional[str] = Field("nilm_sec_token_2026", description="Security authentication token")
+    auth_token: str = Field(..., min_length=4, description="Required control authentication token")
     command_id: Optional[str] = Field(None, description="Optional command ID for idempotency")
     operator: Optional[str] = Field("SCADA_Operator", description="Operator identity")
     source: Optional[str] = Field(None, description="Target source channel: wokwi or hardware")
@@ -1191,9 +1250,10 @@ def send_control_command(payload: ControlPayload):
     with data_lock:
         ch["latest_data"]["breaker_status"] = ch["breaker_status"]
 
-    # Persist in SQLite audit log
+    # Persist in SQLite audit log tagged with target device_id
     audit_record = {
         "timestamp": now_iso,
+        "device_id": ch["device_id"],
         "command_id": cmd_id,
         "action": f"{action} ({src})",
         "operator": payload.operator,
@@ -1214,18 +1274,22 @@ def send_control_command(payload: ControlPayload):
     }
 
 
+def _source_device_ids(src: str) -> List[str]:
+    return ["esp32-wokwi-01", "esp32-nilm-01"] if src == "wokwi" else ["esp32-hardware-01"]
+
+
 @app.get("/api/audit-commands")
-def get_audit_log():
-    """Returns recent remote load-shedding and breaker actuation audit records."""
-    return get_recent_audit_commands(20)
+def get_audit_log(source: Optional[str] = None):
+    """Returns recent remote load-shedding and breaker actuation audit records filtered by source."""
+    src = normalize_source(source)
+    return get_recent_audit_commands(20, _source_device_ids(src))
 
 
 @app.get("/api/events")
 def get_persisted_events(source: Optional[str] = None):
     """Returns historical appliance transition events from SQLite filtered by source."""
     src = normalize_source(source)
-    dev_ids = ["esp32-wokwi-01", "esp32-nilm-01"] if src == "wokwi" else ["esp32-hardware-01"]
-    return load_events_from_db(50, dev_ids)
+    return load_events_from_db(50, _source_device_ids(src))
 
 
 @app.get("/api/status")
@@ -1257,7 +1321,6 @@ def get_status(source: Optional[str] = None):
 
         return {
             "timestamp": data.get("timestamp"),
-            "simulation_mode": SIMULATION_MODE,
             "active_source": src,
             "sources": _build_sources_summary(),
             "mode": data.get("mode"),
@@ -1279,6 +1342,15 @@ def get_status(source: Optional[str] = None):
                 "gyro_z_dps": 0.0,
                 "vibration_magnitude_g": 1.0,
             }),
+            "harmonics": data.get("harmonics", {
+                "source": "standby",
+                "thd_pct": 0.9,
+                "h1_pct": 100.0,
+                "h3_pct": 0.8,
+                "h5_pct": 0.4,
+                "h7_pct": 0.2,
+                "h9_pct": 0.1,
+            }),
             "analytics": data.get("analytics", {
                 "energy_kwh": 0.0,
                 "cost_inr": 0.0,
@@ -1299,13 +1371,14 @@ def get_status(source: Optional[str] = None):
             }),
             "edge_benchmark": data.get("edge_benchmark", {
                 "inference_latency_us": 14,
+                "free_heap_kb": 0.0,
                 "ram_usage_kb": 42.6,
                 "flash_usage_kb": 184.2,
-                "hardware": "DOIT ESP32 DEVKIT V1 (240MHz)" if src == "hardware" else "ESP32 Xtensa 240MHz",
+                "hardware": "DOIT ESP32 DEVKIT V1 (240MHz)" if src == "hardware" else "ESP32 DevKit V1 (Wokwi)",
                 "execution_location": "Physical Hardware (On-Chip)" if src == "hardware" else "Edge Node (Wokwi on-chip)",
             }),
             "recent_events": ch["event_history"][-20:],
-            "recent_audits": get_recent_audit_commands(5),
+            "recent_audits": get_recent_audit_commands(5, _source_device_ids(src)),
             "ml_inference": data.get("ml_inference"),
             "model_metrics": model_metrics,
             "appliance_states": appliance_states,
